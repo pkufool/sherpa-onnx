@@ -334,6 +334,7 @@ if(SHERPA_ONNX_ENABLE_TTS)
     offline-tts-supertonic-unicode-processor.cc
     offline-tts-vits-model-config.cc
     offline-tts-vits-model.cc
+    offline-tts-zipvoice-edit.cc
     offline-tts-zipvoice-model-config.cc
     offline-tts-zipvoice-model.cc
     offline-tts.cc
@@ -917,8 +918,9 @@ if(SHERPA_ONNX_ENABLE_TESTS)
       melo-tts-lexicon-test.cc
       offline-tts-frontend-test.cc
       offline-tts-kitten-impl-test.cc
-      sentence-piece-tokenizer-test.cc
       offline-tts-supertonic-unicode-processor-test.cc
+      offline-tts-zipvoice-edit-test.cc
+      sentence-piece-tokenizer-test.cc
     )
   endif()
 

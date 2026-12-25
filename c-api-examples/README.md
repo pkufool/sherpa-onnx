@@ -9,6 +9,10 @@ for details.
 
 ## File descriptions
 
+- [zipvoice-tts-zh-en-c-api.c](./zipvoice-tts-zh-en-c-api.c) demonstrates the
+  ZipVoice generation API. See the [editing example](../sherpa-onnx/c-api/docs/tts.dox)
+  for replacing marked words with automatic MFA alignment.
+
 - [Offline speaker diarization](./offline-speaker-diarization-c-api.c) and
   [streaming Nemotron 3 examples](../sherpa-onnx/c-api/docs/speaker-diarization.dox).
 

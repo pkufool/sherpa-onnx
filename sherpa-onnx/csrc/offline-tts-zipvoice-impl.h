@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -19,6 +20,7 @@
 #include "sherpa-onnx/csrc/math.h"
 #include "sherpa-onnx/csrc/offline-tts-frontend.h"
 #include "sherpa-onnx/csrc/offline-tts-impl.h"
+#include "sherpa-onnx/csrc/offline-tts-zipvoice-edit.h"
 #include "sherpa-onnx/csrc/offline-tts-zipvoice-model-config.h"
 #include "sherpa-onnx/csrc/offline-tts-zipvoice-model.h"
 #include "sherpa-onnx/csrc/onnx-utils.h"
@@ -139,6 +141,15 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
    *
    * Supported extra parameters:
    *
+   *  - Mark one span in reference_text with braces and pass the replacement
+   *    as text. This enables automatic MFA timing without extra settings.
+   *  - edit_mfa_model_dir: override discovery of the external MFA directory.
+   *  - edit_start and edit_end: optional manual [start, end) in seconds.
+   *    In manual mode the first words default to start zero and the last
+   *    words default to the end of the recording.
+   *  - edit_duration: replacement seconds, default keeps the sample count.
+   *    Edits require the lexicon, speed 1 and text input. They bypass
+   *    silence scaling and sentence chunking.
    *  - debug, int, default from model config
    *  - min_words_in_sentence, int, default 5.
    *    Merge adjacent sentences if the number of words is less than this.
@@ -249,6 +260,29 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
     if (guidance_scale <= 0) {
       SHERPA_ONNX_LOGE("guidance_scale must be > 0. Given: %f", guidance_scale);
       return {};
+    }
+
+    if (ZipvoiceEdit::Requested(config)) {
+      if (!std::isfinite(t_shift) || !std::isfinite(feat_scale) ||
+          !std::isfinite(target_rms) || !std::isfinite(guidance_scale)) {
+        SHERPA_ONNX_LOGE("Non-finite ZipVoice edit settings");
+        return {};
+      }
+      if (speed != 1 || t_shift <= 0 || !config.tokens.empty() ||
+          !config.phoneme_codepoints.empty() || lexicon_str_.empty()) {
+        SHERPA_ONNX_LOGE(
+            "ZipVoice editing requires text input, a lexicon, "
+            "speed 1 and positive t_shift");
+        return {};
+      }
+      auto edited =
+          GenerateEdit(text, config, num_steps, feat_scale, t_shift, target_rms,
+                       guidance_scale, make_step_callback(0, 1));
+      if (callback && !edited.samples.empty()) {
+        callback(edited.samples.data(),
+                 static_cast<int32_t>(edited.samples.size()), 1.0f);
+      }
+      return edited;
     }
 
     // Tokenize reference text
@@ -635,6 +669,130 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
     }
   }
 
+  GeneratedAudio GenerateEdit(const std::string &text,
+                              const GenerationConfig &config, int32_t num_steps,
+                              float feat_scale, float t_shift, float target_rms,
+                              float guidance_scale,
+                              const ZipvoiceStepCallback &on_step) const {
+    ZipvoiceEdit edit;
+    if (!edit.Init(config, config_.model.zipvoice.encoder)) {
+      return {};
+    }
+
+    const auto &src = config.reference_audio;
+    const auto &meta = model_->GetMetaData();
+    int32_t rate = config.reference_sample_rate;
+    int32_t n = static_cast<int32_t>(src.size());
+    double ratio = static_cast<double>(meta.sample_rate) / rate;
+    // Do not use leading or trailing silence outside the marked words as
+    // speaker context. Splice still preserves those samples.
+    bool has_left = !edit.parts[0].empty();
+    bool has_right = !edit.parts[2].empty();
+    int32_t prefix_len = has_left ? edit.begin : 0;
+    int32_t suffix_len = has_right ? n - edit.end : 0;
+    if ((has_left && prefix_len * ratio <= meta.n_fft / 2.0) ||
+        (has_right && suffix_len * ratio <= meta.n_fft / 2.0) ||
+        meta.hop_length <= 0 || meta.num_mels <= 0 ||
+        meta.feat_dim != meta.num_mels) {
+      SHERPA_ONNX_LOGE("Insufficient context or invalid ZipVoice mel settings");
+      return {};
+    }
+
+    // Preserve sentence-final punctuation unless the replacement supplies it.
+    auto replacement = Trim(text);
+    if (!has_right && !replacement.empty() &&
+        IsLexiconWordChar(Utf8ToUtf32(replacement).back())) {
+      auto old = Trim(ReplacePunctuations(edit.parts[1]));
+      if (!old.empty() &&
+          (old.back() == '.' || old.back() == '?' || old.back() == '!')) {
+        replacement += old.back();
+      }
+    }
+
+    auto left =
+        TokenizeText(edit.parts[0], config_.model.debug, TextRole::kContext);
+    auto middle =
+        TokenizeText(replacement, config_.model.debug, TextRole::kReplacement);
+    auto right =
+        TokenizeText(edit.parts[2], config_.model.debug, TextRole::kContext);
+    if ((has_left && left.empty()) || middle.empty() ||
+        (has_right && right.empty())) {
+      SHERPA_ONNX_LOGE(
+          "Failed to tokenize the ZipVoice edit. Check the lexicon");
+      return {};
+    }
+
+    // Share one gain, but extract each side separately so centered windows
+    // and the resampler cannot leak any of the removed word into the prompt.
+    Eigen::Map<const Eigen::VectorXf> samples(src.data(), n);
+    float rms = std::sqrt((samples.head(prefix_len).squaredNorm() +
+                           samples.tail(suffix_len).squaredNorm()) /
+                          (prefix_len + suffix_len));
+    if (!std::isfinite(rms) || rms <= 0) {
+      SHERPA_ONNX_LOGE("Silent or invalid reference audio around the edit");
+      return {};
+    }
+    float gain = std::max(1.0f, target_rms / rms);
+    auto extract = [&](int32_t start, int32_t len) {
+      if (len == 0) {
+        return std::vector<float>{};
+      }
+      std::vector<float> scaled(len);
+      Scale(src.data() + start, gain, len, scaled.data());
+      std::vector<float> features;
+      ComputeMelSpectrogram(scaled, rate, feat_scale, &features);
+      return features;
+    };
+    auto speech = extract(0, prefix_len);
+    auto suffix = extract(edit.end, suffix_len);
+    int64_t dim = meta.num_mels;
+    int64_t frames = static_cast<int64_t>(
+        std::ceil(edit.num_samples * ratio / meta.hop_length));
+    ZipvoiceEditLayout layout;
+    layout.tokens = {static_cast<int64_t>(left.size()),
+                     static_cast<int64_t>(middle.size()),
+                     static_cast<int64_t>(right.size())};
+    layout.frames = {static_cast<int64_t>(speech.size()) / dim, frames,
+                     static_cast<int64_t>(suffix.size()) / dim};
+    if (layout.tokens[1] > frames) {
+      SHERPA_ONNX_LOGE("Too many replacement tokens. Increase edit_duration");
+      return {};
+    }
+
+    // The ONNX text encoder requires two nonempty sequences. At the start
+    // of a sentence the replacement comes first, followed by the suffix.
+    if (has_left) {
+      middle.insert(middle.end(), right.begin(), right.end());
+    }
+    const auto &head = has_left ? left : middle;
+    const auto &tail = has_left ? middle : right;
+    speech.resize(speech.size() + frames * dim, 0.0f);
+    speech.insert(speech.end(), suffix.begin(), suffix.end());
+    auto decoded = Process(tail, head, speech, 1.0f, num_steps, feat_scale,
+                           t_shift, guidance_scale, on_step, &layout);
+    if (decoded.samples.empty()) {
+      return {};
+    }
+
+    int64_t offset = layout.frames[0] * meta.hop_length;
+    int64_t length = frames * meta.hop_length;
+    if (offset + length > decoded.samples.size()) {
+      SHERPA_ONNX_LOGE("Vocoder returned too few samples for the edit");
+      return {};
+    }
+    const float *start = decoded.samples.data() + offset;
+    std::vector<float> patch;
+    if (rate == meta.sample_rate) {
+      patch.assign(start, start + length);
+    } else {
+      float cutoff = 0.99f * 0.5f * std::min(rate, meta.sample_rate);
+      LinearResample resampler(meta.sample_rate, rate, cutoff, 6);
+      resampler.Resample(start, length, true, &patch);
+    }
+    Scale(patch.data(), 1.0f / gain, patch.size(), patch.data());
+    return edit.Splice(config, std::move(patch));
+  }
+
   GeneratedAudio GenerateChunk(const std::string &text,
                                const std::vector<int64_t> &prompt_tokens,
                                const std::vector<float> &prompt_features,
@@ -686,7 +844,8 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
                          const std::vector<float> &prompt_features, float speed,
                          int32_t num_steps, float feat_scale, float t_shift,
                          float guidance_scale,
-                         const ZipvoiceStepCallback &on_step) const {
+                         const ZipvoiceStepCallback &on_step,
+                         const ZipvoiceEditLayout *edit = nullptr) const {
     auto memory_info =
         Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
 
@@ -717,7 +876,7 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
     Ort::Value mel =
         model_->Run(std::move(tokens_tensor), std::move(prompt_tokens_tensor),
                     std::move(prompt_features_tensor), speed, num_steps,
-                    t_shift, guidance_scale, on_step);
+                    t_shift, guidance_scale, on_step, edit);
     if (!mel) {
       return {};
     }
@@ -760,7 +919,11 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
     }
   }
 
-  std::vector<int64_t> TokenizeText(const std::string &text, bool debug) const {
+  enum class TextRole : uint8_t { kContinuation, kContext, kReplacement };
+
+  std::vector<int64_t> TokenizeText(
+      const std::string &text, bool debug,
+      TextRole role = TextRole::kContinuation) const {
     std::vector<int64_t> ids;
     std::string normalized = NormalizeNfc(ReplacePunctuations(text));
 
@@ -772,16 +935,39 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
 #endif
     }
 
+    // Ordinary TTS skips unknown words. A partial replacement could
+    // silently remove speech, so reject it before running the decoder.
+    bool require_all_words = role == TextRole::kReplacement;
+    if (require_all_words) {
+      auto chars = Utf8ToUtf32(normalized);
+      if (std::none_of(chars.begin(), chars.end(), IsLexiconWordChar)) {
+        return {};
+      }
+    }
+
     std::vector<std::string> words = SplitUtf8(normalized);
+    // SplitUtf8 drops whitespace. Keep the internal word separators used
+    // by ZipVoice's text encoder without breaking multiword lexicon lookups.
+    auto space = token_str2id_.find(" ");
+    std::vector<bool> space_before;
+    if (role != TextRole::kContinuation && space != token_str2id_.end()) {
+      space_before.resize(words.size());
+      size_t pos = 0;
+      for (size_t j = 0; j < words.size(); ++j) {
+        auto start = normalized.find(words[j], pos);
+        if (start == std::string::npos) {
+          break;
+        }
+        space_before[j] = j > 0 && start > pos;
+        pos = start + words[j].size();
+      }
+    }
 
     int32_t i = 0;
     int32_t n = static_cast<int32_t>(words.size());
     while (i < n) {
-      if (words[i] == " ") {
-        auto it = token_str2id_.find(" ");
-        if (it != token_str2id_.end()) ids.push_back(it->second);
-        ++i;
-        continue;
+      if (!space_before.empty() && space_before[i] && !ids.empty()) {
+        ids.push_back(space->second);
       }
       if (IsPunctWord(words[i])) {
         auto it = token_str2id_.find(words[i]);
@@ -835,6 +1021,8 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
               }
               auto tok_ids = ConvertPhonemeStringsToIds(it->second);
               ids.insert(ids.end(), tok_ids.begin(), tok_ids.end());
+            } else if (require_all_words) {
+              return {};
             } else if (debug) {
               SHERPA_ONNX_LOGE("OOV character skipped: '%s'", ch.c_str());
             }
@@ -857,10 +1045,14 @@ class OfflineTtsZipvoiceImpl : public OfflineTtsImpl {
                 }
                 auto tok_ids = ConvertPhonemeStringsToIds(it2->second);
                 ids.insert(ids.end(), tok_ids.begin(), tok_ids.end());
+              } else if (require_all_words) {
+                return {};
               } else if (debug) {
                 SHERPA_ONNX_LOGE("OOV word skipped: '%s'", part.c_str());
               }
             }
+          } else if (require_all_words) {
+            return {};
           } else if (debug) {
             SHERPA_ONNX_LOGE("OOV word skipped: '%s'", words[i].c_str());
           }

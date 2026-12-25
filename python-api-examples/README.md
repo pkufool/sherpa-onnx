@@ -1,5 +1,11 @@
 # File description
 
+- [zipvoice-edit.py](./zipvoice-edit.py) replaces one marked phrase in a
+  mono recording using speech before it, after it, or both. Braces enable
+  automatic MFA timing. Use `--position first` or `--position last` to try
+  one-sided edits. The script includes model downloads. Build the Python
+  package from this checkout to use the new generation options.
+
 See [Nemotron 3 diarization](../scripts/nemo/nemotron-3-diarization/README.md)
 for model preparation and an end-to-end Python example.
 

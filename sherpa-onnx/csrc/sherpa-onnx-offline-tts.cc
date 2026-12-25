@@ -3,13 +3,16 @@
 // Copyright (c)  2023  Xiaomi Corporation
 
 #include <chrono>  // NOLINT
+#include <cmath>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <string>
 #include <utility>
 
-#include "sherpa-onnx/csrc/offline-tts.h"
 #include "sherpa-onnx/csrc/macros.h"
+#include "sherpa-onnx/csrc/offline-tts-zipvoice-edit.h"
+#include "sherpa-onnx/csrc/offline-tts.h"
 #include "sherpa-onnx/csrc/parse-options.h"
 #include "sherpa-onnx/csrc/wave-reader.h"
 #include "sherpa-onnx/csrc/wave-writer.h"
@@ -20,7 +23,7 @@ static int32_t AudioCallback(const float * /*samples*/, int32_t n,
   return 1;
 }
 
-int main(int32_t argc, char *argv[]) {
+int main(int32_t argc, char *argv[]) try {
   const char *kUsageMessage = R"usage(
 Offline/Non-streaming text-to-speech with sherpa-onnx
 
@@ -92,6 +95,35 @@ wget https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-
  --output-filename=./generated-zipvoice.wav \
  "小米的价值观是真诚, 热爱. 真诚，就是不欺人也不自欺. 热爱, 就是全心投入并享受其中."
 
+ZipVoice editing with the ZipVoice files above and an alignment model from
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/fa-models
+
+wget https://github.com/k2-fsa/sherpa-onnx/releases/download/fa-models/english-mfa-v3.1.0.tar.bz2
+tar xvf english-mfa-v3.1.0.tar.bz2
+
+./bin/sherpa-onnx-offline-tts \
+ --zipvoice-encoder=./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/encoder.int8.onnx \
+ --zipvoice-decoder=./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.int8.onnx \
+ --zipvoice-lexicon=./lexicon-en-us.txt \
+ --zipvoice-tokens=./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/tokens.txt \
+ --zipvoice-vocoder=./vocos_24khz.onnx \
+ --reference-audio=./english-mfa-v3.1.0/en.wav \
+ --reference-text="ask not what your {country} can do for you, ask what you can do for your country." \
+ --zipvoice-guidance-scale=3 \
+ --num-steps=8 \
+ --output-filename=./edited.wav \
+ "city"
+
+Mark the old words with {braces}. MFA finds their times automatically.
+To edit the first words, mark "{ask not}" and use "tell me" as replacement.
+To edit the last word, mark the final "{country}." and use "city".
+To override the MFA model location, use
+ --zipvoice-edit-mfa-model-dir=./english-mfa-v3.1.0
+
+To override alignment with manual times for the first country, add
+ --zipvoice-edit-start=0.84 \
+ --zipvoice-edit-end=1.22
+
 It will generate a file specified by --output-filename.
 
 You can find more models at
@@ -115,7 +147,22 @@ or details.
   std::string reference_text;
   po.Register(
       "reference-text", &reference_text,
-      "Reference text for the reference audio. Required by ZipVoice TTS.");
+      "Reference text for the reference audio. ZipVoice aligns {marked words} "
+      "automatically and replaces them with the text argument.");
+
+  std::string edit_start;
+  std::string edit_end;
+  std::string edit_duration;
+  std::string edit_mfa_model_dir;
+  po.Register("zipvoice-edit-start", &edit_start,
+              "Manual inclusive start in seconds. Omit both times to use MFA.");
+  po.Register("zipvoice-edit-end", &edit_end,
+              "Manual exclusive end in seconds. Omit both times to use MFA.");
+  po.Register(
+      "zipvoice-edit-duration", &edit_duration,
+      "Replacement duration in seconds. Defaults to the marked interval.");
+  po.Register("zipvoice-edit-mfa-model-dir", &edit_mfa_model_dir,
+              "Override the automatic choice of MFA model directory.");
 
   sherpa_onnx::GenerationConfig gen_config;
 
@@ -185,6 +232,27 @@ or details.
   bool is_zipvoice_tts = !config.model.zipvoice.encoder.empty() &&
                          !config.model.zipvoice.decoder.empty();
 
+  if (is_zipvoice_tts) {
+    gen_config.reference_text = reference_text;
+  }
+  if (!edit_start.empty()) {
+    gen_config.extra["edit_start"] = edit_start;
+  }
+  if (!edit_end.empty()) {
+    gen_config.extra["edit_end"] = edit_end;
+  }
+  if (!edit_duration.empty()) {
+    gen_config.extra["edit_duration"] = edit_duration;
+  }
+  if (!edit_mfa_model_dir.empty()) {
+    gen_config.extra["edit_mfa_model_dir"] = edit_mfa_model_dir;
+  }
+  bool editing = sherpa_onnx::ZipvoiceEdit::Requested(gen_config);
+  if (editing && !is_zipvoice_tts) {
+    fprintf(stderr, "Voice editing requires a ZipVoice model.\n");
+    return EXIT_FAILURE;
+  }
+
   gen_config.sid = sid;
   gen_config.silence_scale = config.silence_scale;
 
@@ -203,7 +271,7 @@ or details.
       SHERPA_ONNX_EXIT(EXIT_FAILURE);
     }
 
-    int32_t sample_rate;
+    int32_t sample_rate = 0;
     bool is_ok = false;
     auto samples =
         sherpa_onnx::ReadWave(reference_audio, &sample_rate, &is_ok);
@@ -216,13 +284,9 @@ or details.
     gen_config.reference_sample_rate = sample_rate;
   }
 
-  if (is_zipvoice_tts) {
-    if (reference_text.empty()) {
-      fprintf(stderr,
-              "You need to provide --reference-text for ZipVoice TTS");
-      SHERPA_ONNX_EXIT(EXIT_FAILURE);
-    }
-    gen_config.reference_text = reference_text;
+  if (is_zipvoice_tts && reference_text.empty()) {
+    fprintf(stderr, "You need to provide --reference-text for ZipVoice TTS");
+    SHERPA_ONNX_EXIT(EXIT_FAILURE);
   }
 
   audio = tts.Generate(po.GetArg(1), gen_config, AudioCallback);
@@ -249,6 +313,13 @@ or details.
   fprintf(stderr, "Real-time factor (RTF): %.3f/%.3f = %.3f\n", elapsed_seconds,
           duration, rtf);
 
+  if (editing) {
+    // ReadWave divides PCM16 by 32768. WriteWave multiplies by 32767 and
+    // truncates. Round to the nearest PCM16 value to preserve the context.
+    for (float &sample : audio.samples) {
+      sample = (sample * 32768 + std::copysign(0.5f, sample)) / 32767;
+    }
+  }
   bool ok = sherpa_onnx::WriteWave(output_filename, audio.sample_rate,
                                    audio.samples.data(), audio.samples.size());
   if (!ok) {
@@ -261,4 +332,7 @@ or details.
   fprintf(stderr, "Saved to %s successfully!\n", output_filename.c_str());
 
   return 0;
+} catch (const std::exception &error) {
+  fprintf(stderr, "TTS failed: %s\n", error.what());
+  return EXIT_FAILURE;
 }

@@ -3121,7 +3121,18 @@ typedef struct SherpaOnnxGenerationConfig {
   const char *reference_text;
   /** Optional number of flow-matching steps. */
   int32_t num_steps;
-  /** Optional model-specific JSON string with extra key/value pairs. */
+  /**
+   * Optional model-specific JSON string. For @ref tts_zipvoice_edit, mark
+   * one span with braces in @c reference_text and pass replacement
+   * text. Braces trigger automatic MFA alignment even when @c extra is NULL.
+   * Override discovery with @c edit_mfa_model_dir or use manual timestamps
+   * @c edit_start and @c edit_end in seconds (exclusive end). In manual mode,
+   * @c edit_start defaults to zero for the first words and @c edit_end
+   * defaults to the recording duration for the last words. Keep speech on
+   * at least one side. Optional @c edit_duration is in seconds. Omitting it
+   * preserves the original sample count. The returned full recording uses
+   * @c reference_sample_rate.
+   */
   const char *extra;
 
   /**

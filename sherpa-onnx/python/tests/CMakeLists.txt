@@ -25,6 +25,7 @@ set(py_test_files
   test_offline_recognizer.py
   test_offline_tts_callback.py
   test_offline_tts_config.py
+  test_offline_tts_zipvoice_edit.py
   test_online_recognizer.py
   test_online_transducer_model_config.py
   test_online_unified_recognizer.py

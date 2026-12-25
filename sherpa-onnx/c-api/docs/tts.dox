@@ -145,6 +145,80 @@ Model package: `sherpa-onnx-zipvoice-distill-int8-zh-en-emilia`
 
 Example source: [zipvoice-tts-zh-en-c-api.c](https://github.com/k2-fsa/sherpa-onnx/blob/master/c-api-examples/zipvoice-tts-zh-en-c-api.c)
 
+@subsection tts_zipvoice_edit Replace a phrase with ZipVoice
+
+Use the ZipVoice configuration above with the TTS lexicon for the recording's
+language. Supply the full mono waveform and original transcript. Mark one
+phrase with braces. Only the replacement goes in the text argument. The
+braces trigger automatic MFA alignment with no timing options.
+The model uses the available context in one pass. Keep speech and transcript
+on at least one side. Use short recordings, speed 1, and no pre-tokenized inputs.
+
+For English set `config.model.zipvoice.lexicon = "./lexicon-en-us.txt";`
+before creating the engine. The [Python example](https://github.com/k2-fsa/sherpa-onnx/blob/master/python-api-examples/zipvoice-edit.py)
+includes the model downloads and the same example recording.
+
+Extract the [alignment model](https://github.com/k2-fsa/sherpa-onnx/releases/tag/fa-models)
+once. ZipVoice selects `zh-aishell3-pinyin` for Chinese transcripts and
+`english-mfa-v3.1.0` for English. It looks in the encoder's directory, its
+parent, then the working directory. Set `ZIPVOICE_MFA_MODEL_DIR` to use a
+custom directory or override it per request with `edit_mfa_model_dir`.
+Use a filesystem directory containing the acoustic model and `lexicon.txt`.
+
+The returned float samples outside the marked interval are unchanged.
+`SherpaOnnxReadWave` divides PCM16 values by 32768, while `SherpaOnnxWriteWave`
+multiplies by 32767 and truncates. The example uses a temporary buffer to
+round back to the original PCM16 values. Skip this conversion when using
+the float samples directly or saving a float WAV. Include `<math.h>` and
+`<stdlib.h>` at the top of the source file.
+
+@code
+const SherpaOnnxWave *wave = SherpaOnnxReadWave("./english-mfa-v3.1.0/en.wav");
+if (wave) {
+  SherpaOnnxGenerationConfig cfg = {0};
+  cfg.speed = 1.0f;
+  cfg.reference_audio = wave->samples;
+  cfg.reference_audio_len = wave->num_samples;
+  cfg.reference_sample_rate = wave->sample_rate;
+  cfg.reference_text = "ask not what your {country} can do for you, "
+                       "ask what you can do for your country.";
+  cfg.num_steps = 8;
+  const SherpaOnnxGeneratedAudio *audio =
+      SherpaOnnxOfflineTtsGenerateWithConfig(tts, "city", &cfg, NULL, NULL);
+  if (audio) {
+    float *pcm = (float *)malloc(audio->n * sizeof(float));
+    if (pcm) {
+      for (int32_t i = 0; i < audio->n; ++i) {
+        float x = audio->samples[i];
+        pcm[i] = (x * 32768 + copysignf(0.5f, x)) / 32767;
+      }
+      SherpaOnnxWriteWave(pcm, audio->n, audio->sample_rate, "edited.wav");
+      free(pcm);
+    }
+    SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio);
+  }
+  SherpaOnnxFreeWave(wave);
+}
+@endcode
+
+- To edit the beginning, mark `{ask not}` and pass `"tell me"` as text. To edit
+  the end, mark the final `{country}.` and pass `"city"`. Mark whole words or
+  Chinese characters. MFA keeps any silence outside the aligned words.
+- To bypass MFA, set `cfg.extra` to `{"edit_start":0.84,"edit_end":1.22}` for
+  the first “country”. Times are seconds on the source waveform, rounded to
+  samples with an inclusive start and exclusive end. In manual mode only,
+  omit the start for the first words to edit from zero or the end for the
+  last words to edit through the last sample. For bundled assets, use the
+  resource-manager forced aligner separately and pass the resulting times.
+- Both modes accept a positive `edit_duration` in seconds. Omitting this
+  preserves the original sample count. The result contains the full recording
+  at its original sample rate. Only samples within the edit are replaced,
+  including up to 5 ms of crossfade at each edge. Silence scaling is bypassed.
+- An invalid edit, failed alignment or cancellation during decoding returns
+  NULL. With `step_progress=1` the callback can cancel by returning 0 at any
+  zero-sample step. The final callback receives the complete edit at progress
+  1. Copy samples before the callback returns if they are needed later.
+
 @section tts_pocket Pocket
 
 Pocket TTS uses a language model flow architecture with multiple ONNX

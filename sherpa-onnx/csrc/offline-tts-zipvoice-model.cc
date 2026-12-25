@@ -25,6 +25,7 @@
 #include "sherpa-onnx/csrc/file-utils.h"
 #include "sherpa-onnx/csrc/macros.h"
 #include "sherpa-onnx/csrc/normal-data-generator.h"
+#include "sherpa-onnx/csrc/offline-tts-zipvoice-edit.h"
 #include "sherpa-onnx/csrc/onnx-utils.h"
 #include "sherpa-onnx/csrc/session.h"
 #include "sherpa-onnx/csrc/text-utils.h"
@@ -67,7 +68,8 @@ class OfflineTtsZipvoiceModel::Impl {
   Ort::Value Run(Ort::Value tokens, Ort::Value prompt_tokens,
                  Ort::Value prompt_features, float speed, int32_t num_steps,
                  float t_shift, float guidance_scale,
-                 const ZipvoiceStepCallback &on_step) {
+                 const ZipvoiceStepCallback &on_step,
+                 const ZipvoiceEditLayout *edit) {
     std::vector<int64_t> tokens_shape =
         tokens.GetTensorTypeAndShapeInfo().GetShape();
 
@@ -78,15 +80,26 @@ class OfflineTtsZipvoiceModel::Impl {
 
     int64_t prompt_feat_len = prompt_feat_shape[1];
 
+    // At speed 1 and one frame per prompt token, the released encoder
+    // emits one embedding per token. Expand within each region ourselves.
+    int64_t encoder_len =
+        edit ? prompt_tokens.GetTensorTypeAndShapeInfo().GetShape()[1]
+             : prompt_feat_len;
     Ort::Value text_condition =
-        RunEncoder(std::move(tokens), std::move(prompt_tokens),
-                   View(&prompt_features), speed);
+        RunEncoder(std::move(tokens), std::move(prompt_tokens), encoder_len,
+                   edit ? 1.0f : speed);
+    if (edit) {
+      text_condition = ExpandEditText(text_condition, *edit, prompt_feat_len);
+      if (!text_condition) {
+        return Ort::Value{nullptr};
+      }
+    }
 
     std::vector<int64_t> text_cond_shape =
         text_condition.GetTensorTypeAndShapeInfo().GetShape();
     int64_t num_frames = text_cond_shape[1];
 
-    if (num_frames <= prompt_feat_len) {
+    if (!edit && num_frames <= prompt_feat_len) {
       SHERPA_ONNX_LOGE(
           "num_frames (%d) <= prompt_feat_len (%d) with speed %.3f. The text "
           "is too short for this speed. Please use a smaller speed or a "
@@ -153,6 +166,26 @@ class OfflineTtsZipvoiceModel::Impl {
       if (on_step && !on_step(step + 1, num_steps)) {
         return Ort::Value{nullptr};
       }
+    }
+
+    if (edit) {
+      // Centered iSTFT produces one fewer hop than the input frame count.
+      // At EOF repeat the last predicted frame for the vocoder only.
+      bool repeat_last = edit->frames[2] == 0;
+      if (repeat_last) {
+        ++x_shape[1];
+      }
+      Ort::Value mel = Ort::Value::CreateTensor<float>(
+          allocator_, x_shape.data(), x_shape.size());
+      float *data = mel.GetTensorMutableData<float>();
+      std::copy(speech_cond_data.begin(), speech_cond_data.end(), data);
+      int64_t start = edit->frames[0] * feat_dim;
+      std::copy_n(x_ptr + start, edit->frames[1] * feat_dim, data + start);
+      if (repeat_last) {
+        std::copy_n(data + (num_frames - 1) * feat_dim, feat_dim,
+                    data + num_frames * feat_dim);
+      }
+      return mel;
     }
 
     int64_t kept_frames = num_frames - prompt_feat_len;
@@ -281,8 +314,31 @@ class OfflineTtsZipvoiceModel::Impl {
     }
   }
 
+  Ort::Value ExpandEditText(const Ort::Value &embed,
+                            const ZipvoiceEditLayout &edit,
+                            int64_t num_frames) {
+    const auto shape = embed.GetTensorTypeAndShapeInfo().GetShape();
+    int64_t dim = meta_data_.feat_dim;
+    auto indices = edit.TokenIndices();
+    if (indices.empty() || indices.size() != num_frames || shape.size() != 3 ||
+        shape[0] != 1 || shape[1] != indices.back() + 1 || shape[2] != dim) {
+      SHERPA_ONNX_LOGE("Invalid ZipVoice edit lengths or encoder output");
+      return Ort::Value{nullptr};
+    }
+
+    int64_t out_shape[] = {1, num_frames, dim};
+    auto ans = Ort::Value::CreateTensor<float>(allocator_, out_shape, 3);
+    const float *src = embed.GetTensorData<float>();
+    float *dst = ans.GetTensorMutableData<float>();
+    for (auto i : indices) {
+      std::copy_n(src + i * dim, dim, dst);
+      dst += dim;
+    }
+    return ans;
+  }
+
   Ort::Value RunEncoder(Ort::Value tokens, Ort::Value prompt_tokens,
-                        Ort::Value prompt_features, float speed) {
+                        int64_t prompt_feat_len, float speed) {
     auto memory_info =
         Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
 
@@ -296,10 +352,6 @@ class OfflineTtsZipvoiceModel::Impl {
       SHERPA_ONNX_EXIT(-1);
     }
 
-    std::vector<int64_t> prompt_feat_shape =
-        prompt_features.GetTensorTypeAndShapeInfo().GetShape();
-
-    int64_t prompt_feat_len = prompt_feat_shape[1];
     int64_t prompt_feat_len_shape = 1;
     Ort::Value prompt_feat_len_tensor = Ort::Value::CreateTensor<int64_t>(
         memory_info, &prompt_feat_len, 1, &prompt_feat_len_shape, 1);
@@ -392,16 +444,17 @@ const OfflineTtsZipvoiceModelMetaData &OfflineTtsZipvoiceModel::GetMetaData()
 
 Ort::Value OfflineTtsZipvoiceModel::Run(Ort::Value tokens,
                                         Ort::Value prompt_tokens,
-                                        Ort::Value prompt_features,
-                                        float speed /*= 1.0*/,
-                                        int32_t num_steps /*= 16*/,
+                                        Ort::Value prompt_features, float speed,
+                                        int32_t num_steps,
                                         float t_shift /*= 0.5f*/,
                                         float guidance_scale /*= 1.0f*/,
                                         const ZipvoiceStepCallback &on_step
+                                        /*= nullptr*/,
+                                        const ZipvoiceEditLayout *edit
                                         /*= nullptr*/) const {
   return impl_->Run(std::move(tokens), std::move(prompt_tokens),
                     std::move(prompt_features), speed, num_steps, t_shift,
-                    guidance_scale, on_step);
+                    guidance_scale, on_step, edit);
 }
 
 #if __ANDROID_API__ >= 9

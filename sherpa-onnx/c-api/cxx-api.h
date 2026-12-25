@@ -1326,7 +1326,18 @@ struct GenerationConfig {
   /** Number of flow-matching steps when supported. */
   int32_t num_steps = 5;
 
-  /** Model-specific extra attributes serialized to JSON internally. */
+  /**
+   * Model-specific attributes serialized to JSON internally. For ZipVoice
+   * editing, mark one span in reference_text with braces and supply
+   * only the replacement as text. MFA alignment is automatic with no extra
+   * options. Override discovery with edit_mfa_model_dir or use edit_start
+   * and edit_end in seconds (exclusive end) for manual timing. Keep speech
+   * on at least one side. In manual mode, edit_start defaults to zero for
+   * the first words and edit_end defaults to the recording duration for
+   * the last words. Optional edit_duration changes the replacement length
+   * in seconds. The full recording is returned at reference_sample_rate.
+   * See @ref tts_zipvoice_edit.
+   */
   std::unordered_map<std::string, std::string> extra;
 
   /**
