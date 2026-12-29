@@ -921,6 +921,7 @@ if(SHERPA_ONNX_ENABLE_TESTS)
       offline-tts-supertonic-unicode-processor-test.cc
       offline-tts-zipvoice-edit-test.cc
       sentence-piece-tokenizer-test.cc
+      zipvoice-cpu-ops-test.cc
     )
   endif()
 

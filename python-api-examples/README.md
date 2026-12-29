@@ -87,7 +87,34 @@ VAD stream.
   with the `GenerationConfig` API.
 
 - [zipvoice-tts.py](./zipvoice-tts.py) It shows how to use ZipVoice for
-  zero-shot TTS with the `GenerationConfig` API.
+  zero-shot TTS with the `GenerationConfig` API. See also the
+  [Linux CPU benchmark](#zipvoice-on-linux-x86-64).
 
 - [zipvoice-tts-play.py](./zipvoice-tts-play.py) It shows how to use ZipVoice
   for zero-shot TTS and plays the generated audio while it is being synthesized.
+
+### ZipVoice on Linux x86-64
+
+Build the Python package from this checkout to enable the AVX2/FMA kernels.
+From the repository root, download and extract the INT8 model and download
+`vocos_24khz.onnx` as shown in [zipvoice-tts.py](./zipvoice-tts.py). Then run
+
+```bash
+python3 -m pip install . onnx numpy soundfile
+model=sherpa-onnx-zipvoice-distill-int8-zh-en-emilia
+python3 scripts/zipvoice/zh-en/optimize_decoder.py \
+  "$model/decoder.int8.onnx" "$model/decoder.cpu.onnx"
+python3 scripts/zipvoice/zh-en/benchmark_cpu.py
+```
+
+The converter checks the released decoder's checksum and writes a separate
+model. It embeds ONNX functions so runtimes without the kernels can run the
+original operations. The fused Swoosh approximation can change the output
+slightly. The original decoder continues to use the standard operators.
+
+For the optimized settings use `decoder.cpu.onnx`, four threads,
+`provider="cpu:scripts/zipvoice/zh-en/zipvoice-cpu.conf"`, four sampling steps
+and `config.extra = {"min_words_in_sentence": "20"}`. The last setting groups
+short clauses to avoid processing the reference twice. It can change prosody
+and delay the first chunk. The benchmark uses a 2.85-second reference and
+reports generation time divided by output duration after warm-up, including Vocos.

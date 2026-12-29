@@ -29,6 +29,7 @@
 #include "sherpa-onnx/csrc/onnx-utils.h"
 #include "sherpa-onnx/csrc/session.h"
 #include "sherpa-onnx/csrc/text-utils.h"
+#include "sherpa-onnx/csrc/zipvoice-cpu-ops.h"
 
 namespace sherpa_onnx {
 
@@ -43,8 +44,6 @@ class OfflineTtsZipvoiceModel::Impl {
         env_, SHERPA_ONNX_TO_ORT_PATH(config.zipvoice.encoder), sess_opts_);
     InitEncoder(nullptr, 0);
 
-    decoder_sess_ = std::make_unique<Ort::Session>(
-        env_, SHERPA_ONNX_TO_ORT_PATH(config.zipvoice.decoder), sess_opts_);
     InitDecoder(nullptr, 0);
   }
 
@@ -257,14 +256,16 @@ class OfflineTtsZipvoiceModel::Impl {
   }
 
   void InitDecoder(void *decoder_data, size_t decoder_data_length) {
+    if (config_.provider == "cpu" || config_.provider.rfind("cpu:", 0) == 0) {
+      cpu_ops_.Register(&sess_opts_);
+    }
+
     if (decoder_data) {
       decoder_sess_ = std::make_unique<Ort::Session>(
           env_, decoder_data, decoder_data_length, sess_opts_);
-    } else if (!decoder_sess_) {
-      SHERPA_ONNX_LOGE(
-          "Please pass model data or initialize the decoder session outside of "
-          "this function");
-      SHERPA_ONNX_EXIT(-1);
+    } else {
+      decoder_sess_ = std::make_unique<Ort::Session>(
+          env_, SHERPA_ONNX_TO_ORT_PATH(config_.zipvoice.decoder), sess_opts_);
     }
     GetInputNames(decoder_sess_.get(), &decoder_input_names_,
                   &decoder_input_names_ptr_);
@@ -404,6 +405,7 @@ class OfflineTtsZipvoiceModel::Impl {
  private:
   OfflineTtsModelConfig config_;
   Ort::Env env_;
+  ZipvoiceCpuOps cpu_ops_;
   Ort::SessionOptions sess_opts_;
   Ort::AllocatorWithDefaultOptions allocator_;
 
