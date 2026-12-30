@@ -47,7 +47,15 @@ static std::string FindMfaModelDir(const std::string &text,
       ContainsCJK(WordKey(text)) ? "zh-aishell3-pinyin" : "english-mfa-v3.1.0";
   auto sep = encoder.find_last_of("/\\");
   auto dir = sep == std::string::npos ? "./" : encoder.substr(0, sep + 1);
-  for (const auto &root : {dir, dir + "../", std::string()}) {
+
+  // Check beside the supplied directory before ".." follows a symlink
+  // to the model's physical parent.
+  auto parent = dir + "../";
+  if (sep != std::string::npos && sep > 0) {
+    auto prev = encoder.find_last_of("/\\", sep - 1);
+    parent = prev == std::string::npos ? "./" : encoder.substr(0, prev + 1);
+  }
+  for (const auto &root : {dir, parent, dir + "../", std::string()}) {
     auto path = root + name;
     if (FileExists(path + "/meta.json") && FileExists(path + "/lexicon.txt")) {
       return path;
