@@ -6,6 +6,7 @@ import hashlib
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
@@ -14,8 +15,36 @@ from onnx import TensorProto, helper, numpy_helper
 DECODER_SHA256 = "3cc2e08a96610d7ea1b227398e97cdbbe0414499741d3aec0b8113db2a2ab251"
 
 
-def optimize(data: bytes) -> onnx.ModelProto:
-    """Replace repeated subgraphs with calls that include portable ONNX bodies."""
+def packed_linear(opsets) -> onnx.FunctionProto:
+    """Reconstruct the original [K,N] weight for runtimes without SME."""
+    nodes = [
+        helper.make_node("Transpose", ["packed"], ["tiles"], perm=[1, 3, 0, 2]),
+        helper.make_node("Flatten", ["tiles"], ["weight"], axis=2),
+        helper.make_node("MatMulInteger", ["x", "weight", "zero"], ["acc"]),
+        helper.make_node("Cast", ["acc"], ["dot"], to=TensorProto.FLOAT),
+        helper.make_node("Mul", ["dot", "scale"], ["scaled"]),
+        helper.make_node("Add", ["bias", "scaled"], ["y"]),
+    ]
+    return helper.make_function(
+        "zipvoice",
+        "PackedLinear",
+        ["x", "packed", "zero", "scale", "bias", "sums"],
+        ["y"],
+        nodes,
+        list(opsets),
+    )
+
+
+def optimize(data: bytes, *, sme: bool = False) -> onnx.ModelProto:
+    """Replace repeated subgraphs with calls that include portable ONNX bodies.
+
+    Args:
+        data: Original ZipVoice Distill INT8 decoder bytes.
+        sme: Pack the projection weights for 512-bit Arm SME.
+
+    Returns:
+        A checked model with the original input and output signatures.
+    """
     if hashlib.sha256(data).hexdigest() != DECODER_SHA256:
         raise ValueError(
             "Expected the original sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.int8.onnx"
@@ -27,6 +56,35 @@ def optimize(data: bytes) -> onnx.ModelProto:
     functions = {}
     replacements = {}
     removed = set()
+    if sme:
+        weights = {w.name: w for w in graph.initializer}
+        functions["PackedLinear"] = packed_linear(model.opset_import)
+
+    def pack_projection(node):
+        bias, product = node.input
+        cast, scale = producers[product].input
+        acc = producers[cast].input[0]
+        x, weight, zero, weight_zero = producers[acc].input
+        w = numpy_helper.to_array(weights[weight])
+        k, n = w.shape
+        if k % 16 or n % 16:
+            return  # Skip the decoder's input and output projections.
+        if numpy_helper.to_array(weights[weight_zero]).item() != 0:
+            raise ValueError("PackedLinear requires symmetric INT8 weights")
+
+        # Each 64-byte SME vector contains four weights for each of 16 outputs.
+        blocks = w.reshape(k // 4, 4, n // 16, 16).transpose(2, 0, 3, 1)
+        sums = numpy_helper.from_array(w.sum(axis=0, dtype=np.int32), weight + "_sums")
+        graph.initializer.append(sums)
+        weights[weight].CopyFrom(numpy_helper.from_array(blocks, weight))
+        removed.update([acc, cast, product, weight_zero])
+        replacements[node.output[0]] = helper.make_node(
+            "PackedLinear",
+            [x, weight, zero, scale, bias, sums.name],
+            node.output,
+            domain="zipvoice",
+            name=node.name,
+        )
 
     def extract(outputs, inputs):
         # Collect the subgraph in dependency order up to the specified inputs.
@@ -78,7 +136,13 @@ def optimize(data: bytes) -> onnx.ModelProto:
 
     slices = defaultdict(list)
     for node in graph.node:
-        if node.name.endswith("/out_proj/Sub_2"):
+        if (
+            sme
+            and node.name.endswith(("/in_proj/Add", "/out_proj/Add", "/out_proj/Add_1"))
+            and node.input[0] in weights
+        ):
+            pack_projection(node)
+        elif node.name.endswith("/out_proj/Sub_2"):
             prefix = node.name.rsplit("/", 1)[0]
             offset = producers[prefix + "/Sub_output_0"].input[1]
             shift = numpy_helper.to_array(producers[offset].attribute[0].t).item()
@@ -120,6 +184,10 @@ def optimize(data: bytes) -> onnx.ModelProto:
     del graph.node[:]
     graph.node.extend(nodes)
     removed.difference_update(out for n in replacements.values() for out in n.output)
+    if sme:
+        for i in reversed(range(len(graph.initializer))):
+            if graph.initializer[i].name in removed:
+                del graph.initializer[i]
     for i in reversed(range(len(graph.value_info))):
         if graph.value_info[i].name in removed:
             del graph.value_info[i]
@@ -135,8 +203,13 @@ def main():
         "decoder", type=Path, help="Path to the original decoder.int8.onnx"
     )
     parser.add_argument("output", type=Path, help="New .onnx file (must not exist)")
+    parser.add_argument(
+        "--sme",
+        action="store_true",
+        help="Pack INT8 projections for 512-bit Arm SME on macOS (e.g. M4)",
+    )
     args = parser.parse_args()
-    model = optimize(args.decoder.read_bytes())
+    model = optimize(args.decoder.read_bytes(), sme=args.sme)
     with args.output.open("xb") as f:
         f.write(model.SerializeToString())
 

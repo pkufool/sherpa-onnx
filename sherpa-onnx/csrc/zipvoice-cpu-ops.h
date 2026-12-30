@@ -23,6 +23,11 @@
     ORT_API_VERSION >= 17
 #include <arm_neon.h>
 #define SHERPA_ONNX_ZIPVOICE_NEON 1
+#if defined(__clang__) && __has_include(<arm_sme.h>) && \
+    __has_builtin(__builtin_arm_get_sme_state)
+#include "sherpa-onnx/csrc/zipvoice-sme.h"
+#define SHERPA_ONNX_ZIPVOICE_SME 1
+#endif
 #endif
 
 #if defined(SHERPA_ONNX_ZIPVOICE_AVX2) || defined(SHERPA_ONNX_ZIPVOICE_NEON)
@@ -255,6 +260,11 @@ class ZipvoiceCpuOps {
       domain_.Add(&left_);
       domain_.Add(&right_);
       domain_.Add(&shift_);
+#if defined(SHERPA_ONNX_ZIPVOICE_SME)
+      if (zipvoice::HasPackedLinear()) {
+        domain_.Add(&linear_);
+      }
+#endif
       options->Add(domain_);
     }
   }
@@ -264,6 +274,9 @@ class ZipvoiceCpuOps {
   zipvoice::FloatOp<zipvoice::SwooshKernel<false>> right_{"SwooshR", 1};
   zipvoice::FloatOp<zipvoice::RelativeShiftAddKernel> shift_{"RelativeShiftAdd",
                                                              2};
+#if defined(SHERPA_ONNX_ZIPVOICE_SME)
+  zipvoice::PackedLinearOp linear_;
+#endif
   Ort::CustomOpDomain domain_{nullptr};
 };
 

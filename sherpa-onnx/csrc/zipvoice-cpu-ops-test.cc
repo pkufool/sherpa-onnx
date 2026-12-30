@@ -6,7 +6,9 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <numeric>
+#include <random>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -71,6 +73,60 @@ TEST(ZipvoiceCpuOps, RelativeShiftAdd) {
     }
   }
 }
+
+#if defined(SHERPA_ONNX_ZIPVOICE_SME)
+TEST(ZipvoiceCpuOps, PackedLinear) {
+  if (!HasPackedLinear()) {
+    GTEST_SKIP();
+  }
+
+  // Use the same test vectors on each run.
+  std::mt19937 rng(42);  // NOLINT(bugprone-random-generator-seed)
+
+  // Include partial row, column and input panels, and the largest input width.
+  for (size_t k : {48, 512, 1920}) {
+    size_t n = 48;
+    std::vector<int8_t> weight(k * n);
+    std::vector<int8_t> packed(k * n);
+    std::vector<int32_t> sums(n);
+    std::vector<float> bias(n);
+    for (size_t j = 0; j < n; ++j) {
+      bias[j] = static_cast<float>(j) / 32;
+      for (size_t l = 0; l < k; ++l) {
+        int8_t w = static_cast<int32_t>(rng() % 256) - 128;
+        weight[l * n + j] = w;
+        sums[j] += w;
+        // [N/16, K/4, 16, 4]
+        packed[((j / 16 * (k / 4) + l / 4) * 16 + j % 16) * 4 + l % 4] = w;
+      }
+    }
+
+    for (size_t rows : {1, 16, 31, 32, 49}) {
+      std::vector<uint8_t> x(rows * k);
+      for (auto &v : x) {
+        v = rng() % 256;
+      }
+      std::vector<float> y(rows * n);
+      PackedLinearKernel::Block block{
+          x.data(),    packed.data(), 137,  0.00013f, bias.data(),
+          sums.data(), y.data(),      rows, k,        n};
+      for (size_t i = 0; i < (rows + 31) / 32; ++i) {
+        PackedLinearKernel::Run(&block, i);
+      }
+      for (size_t i = 0; i < rows; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+          int32_t sum = 0;
+          for (size_t l = 0; l < k; ++l) {
+            sum += (x[i * k + l] - block.zero) * weight[l * n + j];
+          }
+          float scaled = sum * block.scale;
+          EXPECT_EQ(y[i * n + j], scaled + bias[j]);
+        }
+      }
+    }
+  }
+}
+#endif
 
 }  // namespace sherpa_onnx::zipvoice
 #endif

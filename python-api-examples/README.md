@@ -121,7 +121,23 @@ python3 scripts/zipvoice/zh-en/benchmark_cpu.py \
   --num-threads "$(sysctl -n hw.perflevel0.physicalcpu)"
 ```
 
-For the optimized settings use `decoder.cpu.onnx`, the chosen thread count,
+On a Mac with 512-bit Arm SME (tested on an M4 Pro), build with a Clang
+toolchain that provides `arm_sme.h`. To compare packed INT8 projections
+with the two decoders above, run
+
+```bash
+python3 scripts/zipvoice/zh-en/optimize_decoder.py --sme \
+  "$model/decoder.int8.onnx" "$model/decoder.sme.onnx"
+python3 scripts/zipvoice/zh-en/benchmark_cpu.py --sme \
+  --num-threads "$(sysctl -n hw.perflevel0.physicalcpu)"
+```
+
+Use `decoder.sme.onnx` to enable packed projections. Without matching CPU or
+compiler support the model runs its embedded ONNX functions. The packed path
+uses ONNX dynamic quantization, which can give different results from ONNX
+Runtime's fused KleidiAI kernels. Compare speech quality on your own prompts.
+
+For either optimized decoder use the chosen thread count,
 `provider="cpu:scripts/zipvoice/zh-en/zipvoice-cpu.conf"`, four sampling steps
 and `config.extra = {"min_words_in_sentence": "20"}`. The last setting groups
 short clauses to avoid processing the reference twice. It can change prosody

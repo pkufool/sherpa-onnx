@@ -59,6 +59,9 @@ def main():
         default=4,
         help="CPU threads per session (default: 4)",
     )
+    parser.add_argument(
+        "--sme", action="store_true", help="Also benchmark decoder.sme.onnx on macOS"
+    )
     args = parser.parse_args()
     if args.num_threads < 1:
         parser.error("--num-threads must be positive")
@@ -89,13 +92,24 @@ def main():
     print("Original decoder, merged")
     measure(original, config, text, 5)
     del original
+    provider = f"cpu:{Path(__file__).with_name('zipvoice-cpu.conf')}"
     optimized = create_tts(
         "./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.cpu.onnx",
         args.num_threads,
-        provider=f"cpu:{Path(__file__).with_name('zipvoice-cpu.conf')}",
+        provider=provider,
     )
     print("Optimized decoder, merged, 200 us spin limit")
     measure(optimized, config, text, 10)
+
+    if args.sme:
+        del optimized
+        packed = create_tts(
+            "./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.sme.onnx",
+            args.num_threads,
+            provider=provider,
+        )
+        print("Packed decoder, merged, 200 us spin limit")
+        measure(packed, config, text, 10)
 
 
 if __name__ == "__main__":
