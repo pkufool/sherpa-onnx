@@ -9,10 +9,6 @@ for details.
 
 ## File descriptions
 
-- [zipvoice-tts-zh-en-c-api.c](./zipvoice-tts-zh-en-c-api.c) demonstrates the
-  ZipVoice generation API. See the [editing example](../sherpa-onnx/c-api/docs/tts.dox)
-  for replacing marked words with automatic MFA alignment.
-
 - [Offline speaker diarization](./offline-speaker-diarization-c-api.c) and
   [streaming Nemotron 3 examples](../sherpa-onnx/c-api/docs/speaker-diarization.dox).
 
@@ -45,6 +41,10 @@ for details.
 
 - [offline-tts-c-api.c](./offline-tts-c-api.c) This file shows how to use the C API
   to convert text to speech with a non-streaming model.
+
+- [zipvoice-tts-zh-en-c-api.c](./zipvoice-tts-zh-en-c-api.c) demonstrates the
+  ZipVoice generation API. See the [editing example](../sherpa-onnx/c-api/docs/tts.dox)
+  for replacing marked words with automatic MFA alignment.
 
 - [offline-machine-translation-c-api.c](./offline-machine-translation-c-api.c)
   shows how to configure the VoxNexus offline machine translation C API, set
