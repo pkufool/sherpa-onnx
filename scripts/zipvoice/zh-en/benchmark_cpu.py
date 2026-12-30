@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare warm ZipVoice CPU latency with the same prompt, text and step count."""
 
+import argparse
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -10,7 +11,7 @@ import sherpa_onnx
 import soundfile as sf
 
 
-def create_tts(decoder, provider="cpu"):
+def create_tts(decoder, num_threads, provider="cpu"):
     model = sherpa_onnx.OfflineTtsZipvoiceModelConfig(
         encoder="./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/encoder.int8.onnx",
         decoder=decoder,
@@ -20,7 +21,7 @@ def create_tts(decoder, provider="cpu"):
     )
     config = sherpa_onnx.OfflineTtsConfig(
         model=sherpa_onnx.OfflineTtsModelConfig(
-            zipvoice=model, num_threads=4, provider=provider
+            zipvoice=model, num_threads=num_threads, provider=provider
         )
     )
     if not config.validate():
@@ -51,6 +52,17 @@ def measure(tts, config, text, runs):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--num-threads",
+        type=int,
+        default=4,
+        help="CPU threads per session (default: 4)",
+    )
+    args = parser.parse_args()
+    if args.num_threads < 1:
+        parser.error("--num-threads must be positive")
+
     prompt, rate = sf.read(
         "./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/test_wavs/news-female.wav",
         dtype="float32",
@@ -62,9 +74,13 @@ def main():
     config.reference_text = "各位村民, 大家新年好!"
     config.num_steps = 4
     text = "今天天气很好，我们一起去公园散步吧。"
-    print(f"sherpa-onnx {sherpa_onnx.version}, ORT {sherpa_onnx.onnxruntime_version}")
+    print(
+        f"sherpa-onnx {sherpa_onnx.version}, ORT {sherpa_onnx.onnxruntime_version}, "
+        f"{args.num_threads} threads"
+    )
     original = create_tts(
-        "./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.int8.onnx"
+        "./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.int8.onnx",
+        args.num_threads,
     )
     print("Original decoder, default splitting")
     measure(original, config, text, 5)
@@ -75,6 +91,7 @@ def main():
     del original
     optimized = create_tts(
         "./sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.cpu.onnx",
+        args.num_threads,
         provider=f"cpu:{Path(__file__).with_name('zipvoice-cpu.conf')}",
     )
     print("Optimized decoder, merged, 200 us spin limit")

@@ -88,14 +88,15 @@ VAD stream.
 
 - [zipvoice-tts.py](./zipvoice-tts.py) It shows how to use ZipVoice for
   zero-shot TTS with the `GenerationConfig` API. See also the
-  [Linux CPU benchmark](#zipvoice-on-linux-x86-64).
+  [CPU benchmark](#zipvoice-on-linux-and-macos).
 
 - [zipvoice-tts-play.py](./zipvoice-tts-play.py) It shows how to use ZipVoice
   for zero-shot TTS and plays the generated audio while it is being synthesized.
 
-### ZipVoice on Linux x86-64
+### ZipVoice on Linux and macOS
 
-Build the Python package from this checkout to enable the AVX2/FMA kernels.
+Build the Python package from this checkout to enable the Linux x86-64
+AVX2/FMA kernels or the macOS Apple Silicon NEON kernels (ONNX Runtime 1.17+).
 From the repository root, download and extract the INT8 model and download
 `vocos_24khz.onnx` as shown in [zipvoice-tts.py](./zipvoice-tts.py). Then run
 
@@ -108,11 +109,19 @@ python3 scripts/zipvoice/zh-en/benchmark_cpu.py
 ```
 
 The converter checks the released decoder's checksum and writes a separate
-model. It embeds ONNX functions so runtimes without the kernels can run the
-original operations. The fused Swoosh approximation can change the output
-slightly. The original decoder continues to use the standard operators.
+model. It groups channel slices into splits and embeds ONNX functions for
+runtimes without the fused kernels. The Swoosh approximation can change the
+output slightly. The original decoder continues to use the standard operators.
 
-For the optimized settings use `decoder.cpu.onnx`, four threads,
+The benchmark defaults to four threads. On Apple Silicon, try the performance
+core count as a starting point and compare latency on your workload.
+
+```bash
+python3 scripts/zipvoice/zh-en/benchmark_cpu.py \
+  --num-threads "$(sysctl -n hw.perflevel0.physicalcpu)"
+```
+
+For the optimized settings use `decoder.cpu.onnx`, the chosen thread count,
 `provider="cpu:scripts/zipvoice/zh-en/zipvoice-cpu.conf"`, four sampling steps
 and `config.extra = {"min_words_in_sentence": "20"}`. The last setting groups
 short clauses to avoid processing the reference twice. It can change prosody

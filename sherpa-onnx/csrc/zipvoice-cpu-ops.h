@@ -11,18 +11,39 @@
 
 #include "onnxruntime_cxx_api.h"  // NOLINT
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__) && \
     (defined(__GNUC__) || defined(__clang__)) && ORT_API_VERSION >= 17
 #include <immintrin.h>
-
 #define SHERPA_ONNX_ZIPVOICE_AVX2 1
+#elif defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__) && \
+    ORT_API_VERSION >= 17
+#include <arm_neon.h>
+#define SHERPA_ONNX_ZIPVOICE_NEON 1
+#endif
+
+#if defined(SHERPA_ONNX_ZIPVOICE_AVX2) || defined(SHERPA_ONNX_ZIPVOICE_NEON)
 
 namespace sherpa_onnx {
 namespace zipvoice {
 
-inline bool HasAvx2Fma() {
+inline bool HasCpuKernels() {
+#if defined(SHERPA_ONNX_ZIPVOICE_AVX2)
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  return true;  // NEON is available on all Apple Silicon Macs.
+#endif
 }
+
+#if defined(SHERPA_ONNX_ZIPVOICE_NEON)
+inline float32x4_t LookupCoefficients(const float *row, uint8x16_t offsets) {
+  uint8x16x2_t table = vld1q_u8_x2(reinterpret_cast<const uint8_t *>(row));
+  return vreinterpretq_f32_u8(vqtbl2q_u8(table, offsets));
+}
+#endif
 
 template <bool IsLeft>
 struct SwooshKernel {
@@ -58,8 +79,10 @@ struct SwooshKernel {
   // coefficients are reproducible with numpy.polynomial:
   // Chebyshev.interpolate(lambda t: np.logaddexp(0, -t-2*j-1), 8)
   //     .convert(kind=Polynomial).coef[::-1]
-  __attribute__((target("avx2,fma"))) static void Run(void *data,
-                                                      size_t index) {
+#if defined(SHERPA_ONNX_ZIPVOICE_AVX2)
+  __attribute__((target("avx2,fma")))
+#endif
+  static void Run(void *data, size_t index) {
     alignas(32) static constexpr float kCoeffs[][8] = {
         {1.1281109216e-05f, -1.8817101769e-06f, 3.1663929651e-08f,
          2.0322879860e-08f, 3.0848707940e-09f, 4.2372498122e-10f,
@@ -93,6 +116,7 @@ struct SwooshKernel {
     const auto &block = *static_cast<const Block *>(data);
     size_t i = index * kBlockSize;
     size_t end = std::min(block.size, i + kBlockSize);
+#if defined(SHERPA_ONNX_ZIPVOICE_AVX2)
     for (; i + 8 <= end; i += 8) {
       auto x = _mm256_loadu_ps(block.src + i);
       auto z = _mm256_sub_ps(x, _mm256_set1_ps(kShift));
@@ -112,6 +136,26 @@ struct SwooshKernel {
       y = _mm256_fnmadd_ps(x, _mm256_set1_ps(0.08f), y);
       _mm256_storeu_ps(block.dst + i, _mm256_sub_ps(y, _mm256_set1_ps(kBias)));
     }
+#else
+    for (; i + 4 <= end; i += 4) {
+      auto x = vld1q_f32(block.src + i);
+      auto z = vsubq_f32(x, vdupq_n_f32(kShift));
+      auto u = vminq_f32(vabsq_f32(z), vdupq_n_f32(15.999999f));
+      auto j = vcvtq_u32_f32(vmulq_n_f32(u, 0.5f));
+      auto center = vfmaq_n_f32(vdupq_n_f32(1.0f), vcvtq_f32_u32(j), 2.0f);
+      auto t = vsubq_f32(u, center);
+      // TBL addresses bytes. Each lane needs offsets 4*j + {0,1,2,3}.
+      auto offsets = vreinterpretq_u8_u32(
+          vmlaq_n_u32(vdupq_n_u32(0x03020100), j, 0x04040404));
+      auto p = LookupCoefficients(kCoeffs[0], offsets);
+      for (size_t k = 1; k < sizeof(kCoeffs) / sizeof(kCoeffs[0]); ++k) {
+        p = vfmaq_f32(LookupCoefficients(kCoeffs[k], offsets), p, t);
+      }
+      auto y = vaddq_f32(p, vmaxq_f32(z, vdupq_n_f32(0.0f)));
+      y = vfmsq_n_f32(y, x, 0.08f);
+      vst1q_f32(block.dst + i, vsubq_f32(y, vdupq_n_f32(kBias)));
+    }
+#endif
     for (; i < end; ++i) {
       float x = block.src[i];
       float z = x - kShift;
@@ -155,7 +199,10 @@ struct RelativeShiftAddKernel {
     size_t width;
   };
 
-  __attribute__((target("avx2"))) static void Run(void *data, size_t row) {
+#if defined(SHERPA_ONNX_ZIPVOICE_AVX2)
+  __attribute__((target("avx2")))
+#endif
+  static void Run(void *data, size_t row) {
     const auto &b = *static_cast<const Block *>(data);
     size_t t = b.width;
     // Query i needs the T contiguous relative scores starting at T-1-i.
@@ -203,7 +250,7 @@ class FloatOp : public Ort::CustomOpBase<FloatOp<Kernel>, Kernel, true> {
 class ZipvoiceCpuOps {
  public:
   void Register(Ort::SessionOptions *options) {
-    if (zipvoice::HasAvx2Fma()) {
+    if (zipvoice::HasCpuKernels()) {
       domain_ = Ort::CustomOpDomain("zipvoice");
       domain_.Add(&left_);
       domain_.Add(&right_);

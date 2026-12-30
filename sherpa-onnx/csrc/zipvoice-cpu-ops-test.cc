@@ -11,7 +11,7 @@
 
 #include "gtest/gtest.h"
 
-#if defined(SHERPA_ONNX_ZIPVOICE_AVX2)
+#if defined(SHERPA_ONNX_ZIPVOICE_AVX2) || defined(SHERPA_ONNX_ZIPVOICE_NEON)
 namespace sherpa_onnx::zipvoice {
 
 template <bool IsLeft>
@@ -25,6 +25,10 @@ static void CheckSwoosh(double shift, double bias) {
   }
   x[0] = -120;
   x[1] = 120;
+  // Exercise different polynomial columns within a single SIMD vector.
+  for (size_t i = 0; i < 8; ++i) {
+    x[8 + i] = static_cast<float>(shift + 2 * i + 0.25);
+  }
   typename Kernel::Block block{x.data(), y.data(), x.size()};
   for (size_t i = 0; i * Kernel::kBlockSize < x.size(); ++i) {
     Kernel::Run(&block, i);
@@ -37,7 +41,7 @@ static void CheckSwoosh(double shift, double bias) {
 }
 
 TEST(ZipvoiceCpuOps, Swoosh) {
-  if (!HasAvx2Fma()) {
+  if (!HasCpuKernels()) {
     GTEST_SKIP();
   }
   CheckSwoosh<true>(4, 0.035);
@@ -45,7 +49,7 @@ TEST(ZipvoiceCpuOps, Swoosh) {
 }
 
 TEST(ZipvoiceCpuOps, RelativeShiftAdd) {
-  if (!HasAvx2Fma()) {
+  if (!HasCpuKernels()) {
     GTEST_SKIP();
   }
   for (size_t t : {1, 7, 32, 71}) {
